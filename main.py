@@ -7,6 +7,7 @@ import random
 
 import uvicorn
 from fastapi import FastAPI, Request, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from groq import Groq
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
@@ -23,6 +24,19 @@ from linebot.v3.messaging import (
 from linebot.v3.webhooks import MessageEvent, TextMessageContent
 
 app = FastAPI()
+
+# 官網聊天視窗會從 novaai-tw.pages.dev 呼叫這台伺服器，所以要開放跨網域（只限官網）
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        item.strip()
+        for item in (os.getenv("WEB_CHAT_ORIGINS") or "http://127.0.0.1:5173,http://localhost:5173").split(",")
+        if item.strip()
+    ],
+    allow_origin_regex=r"https://([a-z0-9-]+\.)?novaai-tw\.pages\.dev",
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")
@@ -707,6 +721,148 @@ async def callback_default(request: Request, x_line_signature: str = Header(None
 @app.post("/callback/{store_id}")
 async def callback_store(store_id: str, request: Request, x_line_signature: str = Header(None)):
     return await dispatch(store_id, request, x_line_signature)
+
+
+# ---------------------------------------------------------------------------
+# NOVA.AI 官網聊天視窗：只回答下面設定好的內容，沒設定的一律請專人回覆
+# ---------------------------------------------------------------------------
+WEB_CONTACT_EMAIL = "mysoulkiki@gmail.com"
+WEB_HANDOFF_REPLY = (
+    "這個問題我先請專人回覆你 🙏\n"
+    f"歡迎留下聯絡方式，或寄信到 {WEB_CONTACT_EMAIL}，我們會盡快回覆。"
+)
+WEB_GREETING_REPLY = "你好，我是 NOVA.AI 的官網小助理。可以問我價格、功能、加購項目，或怎麼開始。"
+
+# (關鍵字, 回覆, 優先加分)。關鍵字越長越精準；同分且答案不同就請專人。
+WEB_FAQ = [
+    (
+        ("多少錢", "價格", "月費", "收費", "費用", "定價", "怎麼算", "報價"),
+        "LINE AI 客服月費 NT$2,500，免建置費，按月計費。\nLINE 官方帳號本身的方案與訊息費用另計，不包含在月費裡。",
+        0,
+    ),
+    (
+        ("建置費", "建置", "開辦費", "初始費", "設定費"),
+        "免建置費。上線協助與基本設定已包含在月費裡。",
+        0.5,
+    ),
+    (
+        ("官方帳號費", "訊息費", "訊息則數", "line官方", "line費用", "另計"),
+        "LINE 官方帳號本身的方案與訊息費用由 LINE 收取，另計，不包含在 NOVA.AI 月費裡。",
+        1,
+    ),
+    (
+        ("有什麼功能", "功能", "能做什麼", "可以做什麼", "做什麼", "提供什麼", "服務內容", "怎麼運作", "包含哪些"),
+        "月費包含：\n・24 小時先回常見問題\n・依你提供的資料回答\n・不確定的問題自動轉給店家，不亂回答\n・可搭配你現有的預約／下單方式\n・我們協助上線與基本設定",
+        0,
+    ),
+    (
+        ("不確定", "答不了", "答不出", "回答不出", "不會回答", "亂回答", "亂答", "搶話", "暫停", "冷門", "轉給", "真人", "人工", "專人"),
+        "遇到不確定的問題，AI 不會亂回答，會請客人稍候，並自動轉給店家。\n轉給店家後，AI 會先暫停一段時間，避免跟老闆搶著回。這些問題也會統一整理，不會一直打擾老闆。",
+        0,
+    ),
+    (
+        ("加購", "額外", "其他服務", "內容維護", "圖文選單", "歡迎訊息", "改價格", "改資料", "維護"),
+        "可以加購的服務：\n・幫你維護回覆內容：＋1,000 元／月\n・改價格或說明資料：500 元／次\n・圖文選單／歡迎訊息：2,000 元／次\n・第二家分店／據點：2,000 元／月\n・IG＋FB 私訊：＋1,200 元／月",
+        0.5,
+    ),
+    (
+        ("instagram", "facebook", "臉書", "私訊", "社群", "多平台", "ig", "fb"),
+        "可以。LINE 穩定後再擴充，同一套答案也能回 IG 與 FB 私訊，加購 ＋1,200 元／月。",
+        0,
+    ),
+    (
+        ("分店", "多店", "第二家", "連鎖", "據點"),
+        "有多家分店可以共用大部分規定，只改各店的地址與營業資訊。第二家分店／據點 2,000 元／月。",
+        0.5,
+    ),
+    (
+        ("怎麼開始", "如何開始", "開始使用", "怎麼申請", "如何申請", "怎麼合作", "怎麼用", "導入", "試用", "諮詢", "上線"),
+        f"到網站的「開始諮詢」頁面留下聯絡方式，或寄信到 {WEB_CONTACT_EMAIL}，我們會協助你上線與基本設定。",
+        0,
+    ),
+    (
+        ("產業", "行業", "適合", "適用", "哪些店", "什麼店", "美容", "美甲", "餐廳", "零售", "電商", "補習班", "診所"),
+        "只要 LINE 官方帳號常被問重複問題，都適合使用，例如零售／電商、餐飲／門市、服務／預約業。",
+        0,
+    ),
+    (
+        ("預約", "訂位", "夯客", "下單", "訂單"),
+        "可搭配你現有的預約／下單方式。AI 負責先回覆常見問題，不會取代你原本的流程。",
+        0,
+    ),
+    (
+        ("代操", "發文", "貼文", "粉專", "發文代操"),
+        "不包含。本方案是客服回覆，不是粉專貼文經營。",
+        0.5,
+    ),
+    (
+        ("你是誰", "你們是誰", "什麼是nova", "novaai是什麼", "做什麼的"),
+        "NOVA.AI 是給 LINE 官方帳號用的 AI 客服，幫你 24 小時先回覆常見問題，不確定的再轉給你。",
+        1,
+    ),
+    (
+        ("聯絡", "email", "信箱", "電話", "怎麼找"),
+        f"可以寄信到 {WEB_CONTACT_EMAIL}，或到「開始諮詢」頁面留言。",
+        0,
+    ),
+]
+WEB_GREETING_KEYWORDS = ("你好", "您好", "哈囉", "hello")
+WEB_CHAT_LIMIT = 30
+WEB_CHAT_WINDOW = 10 * 60
+_web_chat_hits = {}
+
+
+def web_chat_answer(message):
+    """回傳 (回覆, 是否命中)。只回設定好的內容，沒命中就請專人。"""
+    text = normalize_faq_text(message).lower()
+    if len(text) < 2:
+        return WEB_HANDOFF_REPLY, False
+    scored = []
+    for keywords, answer, bonus in WEB_FAQ:
+        best = 0
+        for keyword in keywords:
+            if keyword in text:
+                best = max(best, len(keyword))
+        if best:
+            scored.append((best + bonus, answer))
+    if scored:
+        scored.sort(key=lambda item: item[0], reverse=True)
+        if len(scored) > 1 and scored[1][0] == scored[0][0] and scored[1][1] != scored[0][1]:
+            return WEB_HANDOFF_REPLY, False
+        return scored[0][1], True
+    if any(word in text for word in WEB_GREETING_KEYWORDS):
+        return WEB_GREETING_REPLY, True
+    return WEB_HANDOFF_REPLY, False
+
+
+def web_chat_allowed(client_id):
+    now = time.time()
+    hits = [t for t in _web_chat_hits.get(client_id, []) if now - t < WEB_CHAT_WINDOW]
+    if len(hits) >= WEB_CHAT_LIMIT:
+        _web_chat_hits[client_id] = hits
+        return False
+    hits.append(now)
+    _web_chat_hits[client_id] = hits
+    return True
+
+
+@app.post("/api/web-chat")
+async def web_chat(request: Request):
+    forwarded = request.headers.get("x-forwarded-for", "")
+    client_id = forwarded.split(",")[0].strip() or (request.client.host if request.client else "unknown")
+    if not web_chat_allowed(client_id):
+        return {"reply": "訊息有點多，請稍後再試，或寄信到 " + WEB_CONTACT_EMAIL, "handoff": True}
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    message = str((data or {}).get("message") or "").strip()[:200]
+    if not message:
+        return {"reply": WEB_GREETING_REPLY, "handoff": False}
+    reply, matched = web_chat_answer(message)
+    if not matched:
+        print("官網聊天未命中:", message)
+    return {"reply": reply, "handoff": not matched}
 
 
 if __name__ == "__main__":
