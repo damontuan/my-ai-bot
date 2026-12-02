@@ -51,7 +51,8 @@ SESSION_TURNS = 8
 SESSION_SECONDS = 30 * 60
 PAUSE_SECONDS = 60 * 60
 _pause_until = {}
-_pause_loaded = set()
+_pause_loaded = {}
+PAUSE_REFRESH_SECONDS = 15
 
 MODELS = [
     "qwen/qwen3.8-27b",
@@ -605,8 +606,10 @@ def should_collect_miss(user_msg, faq_pairs, tagged_unanswered):
     return faq_coverage_score(text, faq_pairs) < 6
 
 
-def load_pauses(spreadsheet_key):
-    if spreadsheet_key in _pause_loaded:
+def load_pauses(spreadsheet_key, force=False):
+    """定時從「暫停名單」同步。店家在試算表刪掉某列，就會立刻恢復 AI 回覆。"""
+    now = time.time()
+    if not force and now - _pause_loaded.get(spreadsheet_key, 0) < PAUSE_REFRESH_SECONDS:
         return
     gc = get_gspread_client()
     sh = gc.open_by_key(spreadsheet_key)
@@ -615,7 +618,7 @@ def load_pauses(spreadsheet_key):
     except Exception:
         ws = sh.add_worksheet(title="暫停名單", rows="200", cols="2")
         ws.append_row(["user_id", "paused_until"])
-    now = time.time()
+    fresh = {}
     for row in ws.get_all_values()[1:]:
         if len(row) < 2 or not row[0]:
             continue
@@ -624,8 +627,12 @@ def load_pauses(spreadsheet_key):
         except ValueError:
             continue
         if until > now:
-            _pause_until[f"{spreadsheet_key}:{row[0]}"] = until
-    _pause_loaded.add(spreadsheet_key)
+            fresh[f"{spreadsheet_key}:{row[0]}"] = until
+    prefix = f"{spreadsheet_key}:"
+    for key in [k for k in _pause_until if k.startswith(prefix)]:
+        del _pause_until[key]
+    _pause_until.update(fresh)
+    _pause_loaded[spreadsheet_key] = now
 
 
 def pause_deadline(store, user_id):
@@ -643,9 +650,8 @@ def mark_paused(store, user_id):
         return
     until = time.time() + PAUSE_SECONDS
     spreadsheet_key = store["spreadsheet_key"]
-    _pause_until[f"{spreadsheet_key}:{user_id}"] = until
     try:
-        load_pauses(spreadsheet_key)
+        load_pauses(spreadsheet_key, force=True)
         ws = get_gspread_client().open_by_key(spreadsheet_key).worksheet("暫停名單")
         values = ws.get_all_values()
         found = None
@@ -659,6 +665,7 @@ def mark_paused(store, user_id):
             ws.append_row([user_id, str(int(until))])
     except Exception as exc:
         print("寫入暫停名單失敗:", repr(exc))
+    _pause_until[f"{spreadsheet_key}:{user_id}"] = until
 
 
 def handle_message(event, store):
