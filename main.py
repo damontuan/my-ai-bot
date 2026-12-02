@@ -835,7 +835,7 @@ def web_chat_answer(message):
         if len(scored) > 1 and scored[1][0] == scored[0][0] and scored[1][1] != scored[0][1]:
             return WEB_HANDOFF_REPLY, False
         return scored[0][1], True
-    if any(word in text for word in WEB_GREETING_KEYWORDS):
+    if text in ("hi", "hey", "hello", "哈囉") or any(word in text for word in WEB_GREETING_KEYWORDS):
         return WEB_GREETING_REPLY, True
     return WEB_HANDOFF_REPLY, False
 
