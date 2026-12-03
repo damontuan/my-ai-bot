@@ -510,6 +510,7 @@ def match_image(user_msg, image_map):
 
 
 HANDOFF_REPLY = "這個問題我先請店長回覆你，請稍候 🙏"
+BUSY_REPLY = "系統剛好忙碌中，請稍後再傳一次訊息 🙏"
 FAQ_STOPWORDS = {
     "可以", "怎麼", "什麼", "請問", "你們", "我們", "是否", "一下", "還是", "如果",
     "因為", "這個", "那個", "好嗎", "店裡", "現在", "今天", "謝謝", "需要", "直接",
@@ -677,6 +678,15 @@ def handle_message(event, store):
         print("店家接手中，順延 60 分鐘且不回覆:", user_id[:8])
         return
     _knowledge, image_map, faq_pairs = get_dynamic_knowledge_base(store["spreadsheet_key"])
+    if not faq_pairs:
+        # 知識庫暫時讀不到時，不能當成「不確定」而暫停客人
+        print("知識庫暫時讀不到，回忙碌訊息，不暫停")
+        config = Configuration(access_token=store["line_token"])
+        with ApiClient(config) as api_client:
+            MessagingApi(api_client).reply_message(
+                ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text=BUSY_REPLY)])
+            )
+        return
     hit = strict_faq_answer(user_msg, faq_pairs)
     image_url = None
     if hit:
