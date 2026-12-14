@@ -4,6 +4,9 @@ import time
 import re
 import datetime
 import random
+import hashlib
+import hmac
+import base64
 
 import uvicorn
 from fastapi import FastAPI, Request, Header, HTTPException
@@ -885,6 +888,192 @@ async def web_chat(request: Request):
     if not matched:
         print("官網聊天未命中:", message)
     return {"reply": reply, "handoff": not matched}
+
+
+# ---------------------------------------------------------------------------
+# 會員專區：購買後由我們開通帳號。資料在「店家清單」試算表的「會員清單」分頁。
+# ---------------------------------------------------------------------------
+MEMBER_SHEET_KEY = (os.getenv("MEMBER_SHEET_KEY") or os.getenv("STORES_SHEET_KEY") or "").strip()
+MEMBER_TOKEN_DAYS = 14
+_member_cache = {"at": 0, "rows": []}
+_member_login_hits = {}
+
+
+def member_token_secret():
+    custom = (os.getenv("MEMBER_TOKEN_SECRET") or "").strip()
+    if custom:
+        return custom
+    return hashlib.sha256((GOOGLE_CREDENTIALS_JSON or "nova-member").encode("utf-8")).hexdigest()
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _b64url_decode(text: str) -> bytes:
+    padding = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + padding)
+
+
+def issue_member_token(username: str) -> str:
+    payload = {"u": username, "exp": int(time.time()) + MEMBER_TOKEN_DAYS * 24 * 3600}
+    body = _b64url(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    sig = _b64url(hmac.new(member_token_secret().encode("utf-8"), body.encode("ascii"), hashlib.sha256).digest())
+    return f"{body}.{sig}"
+
+
+def verify_member_token(token: str):
+    try:
+        body, sig = (token or "").split(".", 1)
+    except ValueError:
+        return None
+    expect = _b64url(hmac.new(member_token_secret().encode("utf-8"), body.encode("ascii"), hashlib.sha256).digest())
+    if not hmac.compare_digest(sig, expect):
+        return None
+    try:
+        payload = json.loads(_b64url_decode(body).decode("utf-8"))
+    except Exception:
+        return None
+    if int(payload.get("exp") or 0) < int(time.time()):
+        return None
+    username = str(payload.get("u") or "").strip()
+    return username or None
+
+
+def parse_member_date(value):
+    text = str(value or "").strip().replace("/", "-")
+    if not text:
+        return None
+    for candidate in (text[:10], text[:19]):
+        for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S"):
+            try:
+                return datetime.datetime.strptime(candidate, fmt).date()
+            except ValueError:
+                continue
+    return None
+
+
+def load_members(force=False):
+    now = time.time()
+    if not force and _member_cache["rows"] and now - _member_cache["at"] < 30:
+        return _member_cache["rows"]
+    if not MEMBER_SHEET_KEY:
+        return []
+    gc = get_gspread_client()
+    sh = gc.open_by_key(MEMBER_SHEET_KEY)
+    try:
+        ws = sh.worksheet("會員清單")
+    except Exception:
+        return []
+    rows = ws.get_all_values()
+    if not rows:
+        return []
+
+    def cell(row, index):
+        return str(row[index]).strip() if len(row) > index else ""
+
+    members = []
+    for raw in rows[1:]:
+        if not raw or not cell(raw, 0) or cell(raw, 0) in ("登入帳號", "帳號"):
+            continue
+        username = cell(raw, 0)
+        members.append(
+            {
+                "username": username,
+                "password": cell(raw, 1),
+                "store_name": cell(raw, 2),
+                "store_id": cell(raw, 3),
+                "plan": cell(raw, 4) or "LINE AI 客服",
+                "start_date": cell(raw, 5),
+                "end_date": cell(raw, 6),
+                "status": cell(raw, 7) or "使用中",
+                "note": cell(raw, 8),
+            }
+        )
+    _member_cache["rows"] = members
+    _member_cache["at"] = now
+    return members
+
+
+def find_member(username: str):
+    needle = (username or "").strip().lower()
+    if not needle:
+        return None
+    for member in load_members():
+        if member["username"].lower() == needle:
+            return member
+    return None
+
+
+def member_usage_payload(member):
+    today = datetime.date.today()
+    start = parse_member_date(member.get("start_date"))
+    end = parse_member_date(member.get("end_date"))
+    used_days = (today - start).days if start else None
+    if used_days is not None and used_days < 0:
+        used_days = 0
+    remain_days = (end - today).days if end else None
+    return {
+        "store_name": member.get("store_name") or "",
+        "store_id": member.get("store_id") or "",
+        "plan": member.get("plan") or "",
+        "status": member.get("status") or "",
+        "start_date": member.get("start_date") or "",
+        "end_date": member.get("end_date") or "",
+        "used_days": used_days,
+        "remain_days": remain_days,
+        "note": member.get("note") or "",
+        "username": member.get("username") or "",
+        "knowledge_hint": "知識庫與 LINE 設定由 NOVA.AI 協助維護；若要改內容請聯絡我們。",
+        "contact_email": WEB_CONTACT_EMAIL,
+    }
+
+
+def member_login_allowed(client_id):
+    now = time.time()
+    hits = [t for t in _member_login_hits.get(client_id, []) if now - t < 10 * 60]
+    if len(hits) >= 20:
+        _member_login_hits[client_id] = hits
+        return False
+    hits.append(now)
+    _member_login_hits[client_id] = hits
+    return True
+
+
+@app.post("/api/member/login")
+async def member_login(request: Request):
+    forwarded = request.headers.get("x-forwarded-for", "")
+    client_id = forwarded.split(",")[0].strip() or (request.client.host if request.client else "unknown")
+    if not member_login_allowed(client_id):
+        raise HTTPException(status_code=429, detail="嘗試次數過多，請稍後再試")
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    username = str((data or {}).get("username") or "").strip()
+    password = str((data or {}).get("password") or "")
+    member = find_member(username)
+    if not member or not hmac.compare_digest(str(member.get("password") or ""), password):
+        raise HTTPException(status_code=401, detail="帳號或密碼不正確")
+    status = str(member.get("status") or "")
+    if status and status not in ("使用中", "試用中"):
+        raise HTTPException(status_code=403, detail=f"此帳號目前狀態為「{status}」，請聯絡 NOVA.AI")
+    token = issue_member_token(member["username"])
+    return {"token": token, "member": member_usage_payload(member)}
+
+
+@app.get("/api/member/me")
+async def member_me(authorization: str = Header(None)):
+    token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    username = verify_member_token(token)
+    if not username:
+        raise HTTPException(status_code=401, detail="請重新登入")
+    member = find_member(username)
+    if not member:
+        raise HTTPException(status_code=401, detail="帳號不存在，請聯絡 NOVA.AI")
+    return {"member": member_usage_payload(member)}
 
 
 if __name__ == "__main__":
